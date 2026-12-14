@@ -54,8 +54,15 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
 
-    steps:
+steps:
       - uses: actions/checkout@v4
+
+      # WiiFin fork : applique automatiquement le support Emby aux sources
+      # avant la compilation (voir patches/emby.patch)
+      - name: Apply Emby patch
+        run: |
+          chmod +x patches/apply-emby-patch.sh
+          ./patches/apply-emby-patch.sh
 
       - name: Host tools
         timeout-minutes: 15
@@ -80,7 +87,7 @@ jobs:
             sed -i "s|#define WIIFIN_VERSION \".*\"|#define WIIFIN_VERSION \"$v\"|" source/version.h
           else
             [ "$INPUT_RELEASE" = "true" ] && { echo "::error::a release needs a version"; exit 1; }
-            v="$(sed -n 's/.*WIIFIN_VERSION "\(.*\)".*/\1/p' source/version.h)-${GITHUB_SHA::7}"
+            v="$(sed -n 's/.*WIIFIN_VERSION "$.*$".*/\1/p' source/version.h)-${GITHUB_SHA::7}"
             # a test build says which commit it is, in the app and its log too
             sed -i "s|#define WIIFIN_VERSION \".*\"|#define WIIFIN_VERSION \"$v\"|" source/version.h
           fi
