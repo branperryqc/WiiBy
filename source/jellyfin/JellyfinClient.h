@@ -177,6 +177,12 @@ struct DiscoveredServer {
     std::string address; // full URL, e.g. "http://192.168.1.10:8096"
 };
 
+/* Serveur détecté : Emby sert son API sous /emby, Jellyfin à la racine. */
+struct JellyfinServerInfo {
+    std::string prefix;   /* "" = Jellyfin, "/emby" = Emby */
+    bool emby = false;
+};
+
 class JellyfinClient {
 public:
     // Bring the network up in the background (call once at boot, and again
@@ -712,4 +718,10 @@ private:
     bool parseUrl(const std::string& url,
                   std::string& host, int& port,
                   std::string& basePath, bool& isHttps);
+    
+                  /* Détection Emby vs Jellyfin */
+    JellyfinServerInfo detectServerInfo(const std::string& host, int port, bool tls,
+                                        const std::string& pathFromUrl);
+    std::string apiPrefixOf(const std::string& serverUrl);
+    bool isEmbyServer(const std::string& serverUrl);
 };

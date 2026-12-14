@@ -228,14 +228,17 @@ bool JellyfinClient::discoverServers(std::vector<DiscoveredServer>& out) {
      * into the address as its sa_len, and the console's IOS takes 8 only
      * (EINVAL on each question otherwise; Dolphin takes 16). */
     const socklen_t IOS_ADDR_LEN = 8;
-    const char* msg = "Who is JellyfinServer?";
+    static const char* QUESTIONS[] = { "Who is JellyfinServer?", "Who is EmbyServer?" };
     auto sendBroadcast = [&](int round) {
-        s32 a = net_sendto(sock, msg, (s32)strlen(msg), 0,
-                           (struct sockaddr*)&dest255, IOS_ADDR_LEN);
-        s32 b = haveSubnet ? net_sendto(sock, msg, (s32)strlen(msg), 0,
-                                        (struct sockaddr*)&destSubnet, IOS_ADDR_LEN)
-                           : 0;
-        SYS_Report("[Discover] question %d: to all %d, to the subnet %d\n", round, (int)a, (int)b);
+        for (const char* msg : QUESTIONS) {
+            s32 a = net_sendto(sock, msg, (s32)strlen(msg), 0,
+                               (struct sockaddr*)&dest255, IOS_ADDR_LEN);
+            s32 b = haveSubnet ? net_sendto(sock, msg, (s32)strlen(msg), 0,
+                                            (struct sockaddr*)&destSubnet, IOS_ADDR_LEN)
+                               : 0;
+            SYS_Report("[Discover] '%s' question %d: to all %d, to the subnet %d\n",
+                       msg, round, (int)a, (int)b);
+        }
     };
     sendBroadcast(1);
 
@@ -603,9 +606,16 @@ int JellyfinClient::httpRequest(const std::string& url,
     int port;
     bool isHttps;
     if (!parseUrl(url, host, port, basePath, isHttps)) return -1;
+
+    /* Emby sert son API sous /emby : applique le préfixe détecté, sauf
+     * s'il est déjà présent dans le chemin. */
+    JellyfinServerInfo info = detectServerInfo(host, port, isHttps, basePath);
+    if (!info.prefix.empty() &&
+        basePath.compare(0, info.prefix.size(), info.prefix) != 0)
+        basePath = info.prefix + basePath;
+
     return request(isHttps, host, port, basePath, method, contentType, body,
                    authToken, responseBody, maxResponse);
-}
 
 // Wii RTC is unreliable and many home Jellyfin servers use self-signed certificates
 // or private CAs that are not in the embedded CA bundle.
@@ -1144,6 +1154,72 @@ int JellyfinClient::request(bool tls, const std::string& host, int port,
     return fail(N_("Connection lost"));
 }
 
+// ---------------------------------------------------------------------------
+// Détection Emby vs Jellyfin
+//
+// Emby sert son API sous /emby ; Jellyfin à la racine.  Le préfixe est
+// détecté une seule fois par serveur (cache) avec des requêtes publiques
+// sans token, et on retient si le serveur est Emby pour désactiver les
+// endpoints qui n'existent que chez Jellyfin (QuickConnect, Trickplay,
+// segments, test de débit).
+// ---------------------------------------------------------------------------
+static std::map<std::string, JellyfinServerInfo> s_serverInfo;
+
+JellyfinServerInfo JellyfinClient::detectServerInfo(
+        const std::string& host, int port, bool tls,
+        const std::string& pathFromUrl) {
+    const std::string key = std::string(tls ? "https://" : "http://") + host +
+                            ":" + std::to_string(port);
+    connLockInit();
+    LWP_MutexLock(s_connLock);
+
+    auto it = s_serverInfo.find(key);
+    if (it != s_serverInfo.end()) { LWP_MutexUnlock(s_connLock); return it->second; }
+
+    JellyfinServerInfo info;
+    bool answered = false;
+    std::string body;
+
+    /* Premier probe sur le chemin saisi par l'utilisateur. */
+    std::string probe = (pathFromUrl == "/")
+        ? "/System/Info/Public"
+        : pathFromUrl + "/System/Info/Public";
+    int st = request(tls, host, port, probe, "GET", "", "", "", body, 4096);
+    if (st == 200) {
+        answered = true;
+    } else if (pathFromUrl == "/") {
+        /* Racine sans réponse : Emby sert tout sous /emby */
+        st = request(tls, host, port, "/emby/System/Info/Public",
+                     "GET", "", "", "", body, 4096);
+        if (st == 200) {
+            answered = true;
+            info.prefix = "/emby";
+        }
+    }
+    if (answered)
+        info.emby = jsonGetString(body, "ProductName").find("Emby") != std::string::npos;
+
+    /* Pas de réponse (serveur injoignable) : défauts conservés, la vraie
+     * erreur remontera de la requête suivante. */
+
+    s_serverInfo[key] = info;
+    LWP_MutexUnlock(s_connLock);
+    return info;
+}
+
+std::string JellyfinClient::apiPrefixOf(const std::string& serverUrl) {
+    std::string host, bp;
+    int port; bool tls;
+    if (!parseUrl(serverUrl, host, port, bp, tls)) return "";
+    return detectServerInfo(host, port, tls, bp).prefix;
+}
+
+bool JellyfinClient::isEmbyServer(const std::string& serverUrl) {
+    std::string host, bp;
+    int port; bool tls;
+    if (!parseUrl(serverUrl, host, port, bp, tls)) return false;
+    return detectServerInfo(host, port, tls, bp).emby;
+}
 // Escape a value for safe embedding inside a JSON string literal.
 static std::string jsonEscapeString(const std::string& s) {
     std::string out;
@@ -1219,6 +1295,7 @@ bool JellyfinClient::quickConnectAuthenticate(const std::string& serverUrl,
                                                const std::string& secret,
                                                JellyfinAuth& out) {
     std::string body = "{\"Secret\":\"" + jsonEscapeString(secret) + "\"}";
+    if (isEmbyServer(serverUrl)) { errMsg = N_("QuickConnect is not available on Emby"); return false; }
     std::string url  = serverUrl + "/Users/AuthenticateWithQuickConnect";
     std::string resp;
     int status = httpRequest(url, "POST", "application/json", body, "", resp);
@@ -2474,6 +2551,7 @@ int JellyfinClient::qualityBitrate(int q) {
  * is left alone. */
 void JellyfinClient::measureLink(const std::string& serverUrl, const JellyfinAuth& auth) {
     if (linkMeasuredFor == serverUrl) return;
+        if (isEmbyServer(serverUrl)) return;   /* pas de test de débit chez Emby */
     /* Two downloads, 64 then 128 KB (Jellyfin rounds sizes up to a power of
      * two; 256 KB would not fit in the response buffer with the headers),
      * and the speed from the difference: the request's own time (round
@@ -2721,8 +2799,9 @@ bool JellyfinClient::getDirectPlayUrl(const std::string& serverUrl,
                can ? "direct" : "transcode, ", can ? "" : why.c_str());
     if (!can) { out.reasons = why; return false; }
     out.playSessionId = jsonGetString(resp, "PlaySessionId");
-    out.url = addScheme(serverUrl) + "/Videos/" + itemId + "/stream?static=true&MediaSourceId=" +
-              mediaSourceId + "&DeviceId=" + s_deviceId + "&PlaySessionId=" + out.playSessionId +
+    out.url = addScheme(serverUrl) + apiPrefixOf(serverUrl) + "/Videos/" + itemId +
+              "/stream?static=true&MediaSourceId=" + mediaSourceId +
+              "&DeviceId=" + s_deviceId + "&PlaySessionId=" + out.playSessionId +
               "&ApiKey=" + auth.accessToken;
     return true;
 }
@@ -2931,7 +3010,13 @@ bool JellyfinClient::getTranscodingUrl(const std::string& serverUrl,
         // came the gap ahead, 4 to 7 s.  Re-encoded, both start on it.
         urlReplaceParam(relUrl, "AllowAudioStreamCopy", "false");
     }
-    outUrl = addScheme(serverUrl) + relUrl;
+    /* La TranscodingUrl de Jellyfin est relative (commence par '/') ; chez
+     * certaines versions d'Emby elle peut être absolue. */
+    if (relUrl.compare(0, 7, "http://") == 0 ||
+        relUrl.compare(0, 8, "https://") == 0)
+        outUrl = relUrl;
+    else
+        outUrl = addScheme(serverUrl) + apiPrefixOf(serverUrl) + relUrl;
     {
         auto q = outUrl.find("?&");
         if (q != std::string::npos) outUrl.replace(q, 2, "?");
@@ -3078,6 +3163,7 @@ bool JellyfinClient::getIntroTimestamps(const std::string& serverUrl,
                                          IntroInfo& out)
 {
     out = IntroInfo{};
+        if (isEmbyServer(serverUrl)) return true;   /* pas de segments chez Emby */    
     auto add = [&](MediaSegment::Kind k, float start, float end) {
         if (end - start < 1.0f || start < 0.0f) return;
         MediaSegment m; m.kind = k; m.start = start; m.end = end;
@@ -3149,6 +3235,7 @@ bool JellyfinClient::getTrickplayInfo(const std::string& serverUrl,
                                       TrickplayInfo& out)
 {
     out = TrickplayInfo{};
+        if (isEmbyServer(serverUrl)) return false;   /* Trickplay = Jellyfin uniquement */
     std::string url = serverUrl + "/Users/" + auth.userId + "/Items/" + itemId + "?Fields=Trickplay";
     std::string resp;
     if (httpRequest(url, "GET", "", "", auth.accessToken, resp) != 200) return false;
@@ -3194,6 +3281,7 @@ bool JellyfinClient::getTrickplayTile(const std::string& serverUrl,
                                       const std::string& mediaSourceId,
                                       int width, int index,
                                       std::string& outBytes)
+    if (isEmbyServer(serverUrl)) { outBytes.clear(); return false; }                                   
 {
     char path[160];
     snprintf(path, sizeof(path), "/Videos/%s/Trickplay/%d/%d.jpg?MediaSourceId=%s",
@@ -3592,18 +3680,20 @@ bool JellyfinClient::getAudioStreamUrl(const std::string& serverUrl,
 
     char audioUrl[1024];
     std::string schemedSvr = addScheme(serverUrl);
+    std::string apiPrefix   = apiPrefixOf(serverUrl);
     if (direct)
         snprintf(audioUrl, sizeof(audioUrl),
-            "%s/Audio/%s/stream?static=true&MediaSourceId=%s&DeviceId=%s&PlaySessionId=%s&ApiKey=%s",
-            schemedSvr.c_str(), itemId.c_str(), itemId.c_str(), s_deviceId.c_str(),
-            outPlaySessionId.c_str(), auth.accessToken.c_str());
+            "%s%s/Audio/%s/stream?static=true&MediaSourceId=%s&DeviceId=%s&PlaySessionId=%s&ApiKey=%s",
+            schemedSvr.c_str(), apiPrefix.c_str(), itemId.c_str(), itemId.c_str(),
+            s_deviceId.c_str(), outPlaySessionId.c_str(), auth.accessToken.c_str());
     else
         snprintf(audioUrl, sizeof(audioUrl),
-            "%s/Audio/%s/stream.mp3?MediaSourceId=%s&DeviceId=%s&PlaySessionId=%s"
+            "%s%s/Audio/%s/stream.mp3?MediaSourceId=%s&DeviceId=%s&PlaySessionId=%s"
             "&AudioCodec=mp3&AudioBitRate=320000&MaxAudioChannels=2&StartTimeTicks=%lld"
             "&TranscodeReasons=%s&ApiKey=%s",
-            schemedSvr.c_str(), itemId.c_str(), itemId.c_str(), s_deviceId.c_str(),
-            outPlaySessionId.c_str(), (long long)startTimeTicks, why.c_str(), auth.accessToken.c_str());
+            schemedSvr.c_str(), apiPrefix.c_str(), itemId.c_str(), itemId.c_str(),
+            s_deviceId.c_str(), outPlaySessionId.c_str(), (long long)startTimeTicks,
+            why.c_str(), auth.accessToken.c_str());
     outUrl = audioUrl;
 
     SYS_Report("[AudioPlaybackInfo] sessionId=%s\n", outPlaySessionId.c_str());

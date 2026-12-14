@@ -67,13 +67,6 @@ jobs:
           retry apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             git make curl tar bzip2 xxd pkg-config python3 python3-venv imagemagick zip rsync gettext fontconfig patch
 
-      # WiiFin fork : applique automatiquement le support Emby aux sources
-      # avant la compilation (voir patches/emby.patch)
-      - name: Apply Emby patch
-        run: |
-          chmod +x patches/apply-emby-patch.sh
-          ./patches/apply-emby-patch.sh
-
       - name: Version
         id: version
         shell: bash
