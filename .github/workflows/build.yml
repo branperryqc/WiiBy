@@ -57,6 +57,11 @@ jobs:
           retry apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             git make curl tar bzip2 xxd pkg-config python3 python3-venv imagemagick zip rsync gettext fontconfig
 
+        # WiiFin fork : applique le support Emby aux sources (restaure le
+        # fichier upstream puis applique les transformations Emby)
+            - name: Apply Emby support
+            run: python3 patches/fix_emby.py
+
       - name: Version
         id: version
         shell: bash
