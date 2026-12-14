@@ -1295,7 +1295,6 @@ bool JellyfinClient::quickConnectAuthenticate(const std::string& serverUrl,
                                                const std::string& secret,
                                                JellyfinAuth& out) {
     std::string body = "{\"Secret\":\"" + jsonEscapeString(secret) + "\"}";
-    if (isEmbyServer(serverUrl)) { errMsg = N_("QuickConnect is not available on Emby"); return false; }
     std::string url  = serverUrl + "/Users/AuthenticateWithQuickConnect";
     std::string resp;
     int status = httpRequest(url, "POST", "application/json", body, "", resp);
@@ -3163,7 +3162,6 @@ bool JellyfinClient::getIntroTimestamps(const std::string& serverUrl,
                                          IntroInfo& out)
 {
     out = IntroInfo{};
-        if (isEmbyServer(serverUrl)) return true;   /* pas de segments chez Emby */    
     auto add = [&](MediaSegment::Kind k, float start, float end) {
         if (end - start < 1.0f || start < 0.0f) return;
         MediaSegment m; m.kind = k; m.start = start; m.end = end;

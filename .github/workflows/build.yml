@@ -14,11 +14,6 @@ name: Build
 # main, on a pull request from a fork, and every Monday.  A pull request
 # from this repository was tested by its branch's push; main only gets
 # what develop passed, so its push and a release only build.
-#
-# The devkitPro and Jellyfin images are pinned (the build job's container,
-# tools/test/server.sh), so a new release cannot break the build or the
-# tests unseen.  Every Monday the workflow runs with their latest versions
-# instead: a failure there means it is time to update a pin, or the code.
 on:
   schedule:
     - cron: '0 5 * * 1'
@@ -37,19 +32,14 @@ on:
         type: boolean
         default: false
 
-# A newer push to the same branch cancels the run in progress (not a run
-# started by hand, which may publish a release)
 concurrency:
   group: build-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   build:
-    # a pull request from this repository: its branch's push ran all this
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
-    # devkitPPC, libogc and the portlibs come with the image: setup.sh then
-    # finds them installed and never calls devkitPro's package server.
     container: ${{ github.event_name == 'schedule' && 'devkitpro/devkitppc:latest' || 'devkitpro/devkitppc:20261016' }}
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -65,7 +55,7 @@ jobs:
           retry() { for i in 1 2 3; do "$@" && return 0; echo "retry $i: $*"; sleep $((i * 15)); done; return 1; }
           retry apt-get update -q -o Acquire::Retries=3
           retry apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
-            git make curl tar bzip2 xxd pkg-config python3 python3-venv imagemagick zip rsync gettext fontconfig patch
+            git make curl tar bzip2 xxd pkg-config python3 python3-venv imagemagick zip rsync gettext fontconfig
 
       - name: Version
         id: version
@@ -80,8 +70,7 @@ jobs:
             sed -i "s|#define WIIFIN_VERSION \".*\"|#define WIIFIN_VERSION \"$v\"|" source/version.h
           else
             [ "$INPUT_RELEASE" = "true" ] && { echo "::error::a release needs a version"; exit 1; }
-            v="$(sed -n 's/.*WIIFIN_VERSION "$.*$".*/\1/p' source/version.h)-${GITHUB_SHA::7}"
-            # a test build says which commit it is, in the app and its log too
+            v="$(awk -F'"' '/WIIFIN_VERSION/{print $2; exit}' source/version.h)-${GITHUB_SHA::7}"
             sed -i "s|#define WIIFIN_VERSION \".*\"|#define WIIFIN_VERSION \"$v\"|" source/version.h
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
@@ -161,8 +150,6 @@ jobs:
       - name: Dolphin
         timeout-minutes: 15
         run: |
-          # a package mirror or a DNS lookup that fails for a moment (it happens
-          # on GitHub's runners) is tried again instead of failing the run
           retry() { for i in 1 2 3; do "$@" && return 0; echo "retry $i: $*"; sleep $((i * 15)); done; return 1; }
           tools/ci/ubuntu-mirror.sh
           retry sudo apt-get update -q -o Acquire::Retries=3
@@ -201,8 +188,6 @@ jobs:
       - name: Dolphin and ffmpeg
         timeout-minutes: 15
         run: |
-          # a package mirror or a DNS lookup that fails for a moment (it happens
-          # on GitHub's runners) is tried again instead of failing the run
           retry() { for i in 1 2 3; do "$@" && return 0; echo "retry $i: $*"; sleep $((i * 15)); done; return 1; }
           tools/ci/ubuntu-mirror.sh
           retry sudo apt-get update -q -o Acquire::Retries=3
@@ -245,7 +230,6 @@ jobs:
           retention-days: 7
 
   release:
-    # the tests skipped (main: what develop passed), or passed
     if: ${{ !cancelled() && inputs.release && needs.build.result == 'success' && needs.smoke.result != 'failure' && needs.playback.result != 'failure' }}
     needs: [build, smoke, playback]
     runs-on: ubuntu-latest
@@ -262,7 +246,6 @@ jobs:
           name: WiiFin v${{ needs.build.outputs.version }}
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
-          # 1.0.0-rc1, 1.1.0-beta...: a pre-release, for testers
           prerelease: ${{ contains(needs.build.outputs.version, '-') }}
           files: |
             WiiFin.dol
